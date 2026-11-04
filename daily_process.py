@@ -418,6 +418,43 @@ def escribir_mtm(vigentes, resultados, md, path, fecha_proceso):
     wb.save(path)
 
 
+def liquidar_vencimientos(vencen, spot):
+    """Liquida las operaciones que vencen con el fixing USDOBS informado en la
+    cartera. Si una operacion no lo trae (ej. el USD Observado aun no estaba
+    publicado), se usa el spot de los datos de mercado como reemplazo.
+    Devuelve (liquidaciones, folios_sin_fixing); cada liquidacion indica en
+    'fuente_fixing' si se uso 'USDOBS' o 'Spot'."""
+    liqs, sin_fixing = [], []
+    for o in vencen:
+        if isinstance(o.get("usdobs"), (int, float)):
+            liq = liquidar_vencimiento(_op_obj(o), o["usdobs"])
+            liq["fuente_fixing"] = "USDOBS"
+        else:
+            sin_fixing.append(o["folio"])
+            liq = liquidar_vencimiento(_op_obj(o), spot)
+            liq["fuente_fixing"] = "Spot"
+        liqs.append(liq)
+    return liqs, sin_fixing
+
+
+def pl_vencimiento(op, liq, vencen, fx_calce=None):
+    """P&L realizado de una operacion que vence = prima + payoff, en CLP.
+    - Prima en CLP por USD: P&L = Prima (CLP) + payoff.
+    - Prima como % del nominal USD: P&L = Prima (USD) x fx + payoff, con fx
+      el tipo de cambio implicito del calce (o del par, o el fixing).
+    Devuelve dict con prima_q (prima unitaria o %), prima_r (prima total en su
+    moneda), pl_clp y fx_prima (None si la prima es en CLP)."""
+    payoff = liq["flujo_pago_clp"]
+    if not _es_prima_pct(op):
+        return dict(prima_q=op.get("prima_clp_usd"), prima_r=(op.get("prima_clp") or 0),
+                    pl_clp=(op.get("prima_clp") or 0) + payoff, fx_prima=None)
+    if fx_calce is None:
+        fx_calce = _fx_por_calce(vencen)
+    fx = fx_calce.get(_clave_calce(op)) or _fx_prima(op, vencen) or liq["fixing"]
+    return dict(prima_q=op.get("prima_pct"), prima_r=op.get("prima_usd"),
+                pl_clp=(op.get("prima_usd") or 0) * fx + payoff, fx_prima=fx)
+
+
 def escribir_vencimientos(vencen, liqs, path, fecha_proceso):
     """Una tabla si todos los vencimientos son del mismo tipo de prima; dos tablas
     (primero CLP por USD, luego % del nominal USD) si hay de ambos tipos."""
@@ -455,16 +492,9 @@ def escribir_vencimientos(vencen, liqs, path, fecha_proceso):
         for o, liq in grupo:
             plazo = (o["venc"] - o["inicio"]).days
             payoff = liq["flujo_pago_clp"]
-            if tipo == "clp":
-                pq, pr = o["prima_clp_usd"], (o["prima_clp"] or 0)
-                pl = (o["prima_clp"] or 0) + payoff
-                fxs.append(None)
-            else:
-                #fx = _fx_prima(o, vencen) or liq["fixing"]
-                fx = fx_calce.get(_clave_calce(o)) or _fx_prima(o, vencen) or liq["fixing"]
-                pq, pr = o["prima_pct"], o["prima_usd"]
-                pl = (o["prima_usd"] or 0) * fx + payoff
-                fxs.append(fx)
+            pv = pl_vencimiento(o, liq, vencen, fx_calce)
+            pq, pr, pl = pv["prima_q"], pv["prima_r"], pv["pl_clp"]
+            fxs.append(pv["fx_prima"])
             filas.append([
                 o["folio"], o["inicio"], o["venc"], plazo, fecha_proceso, o["par"],
                 o["contraparte"], o["lado"], o["tipo"], o["modalidad"], o["entrega"],
@@ -597,17 +627,12 @@ def procesar(grid_path, ops_path, fecha_proceso=None, out_dir="salidas",
     # (ej. el USD Observado del dia aun no estaba publicado), se usa el spot
     # de la planilla de datos de mercado como reemplazo, y se deja constancia
     # en los avisos -no se detiene el proceso completo por esto.
-    sin_fixing = [o["folio"] for o in vencen
-                  if not isinstance(o.get("usdobs"), (int, float))]
+    liqs, sin_fixing = liquidar_vencimientos(vencen, md.spot)
     if sin_fixing:
         avisos.append(
             f"vencimientos sin fixing USDOBS informado en la cartera: "
             f"{', '.join(sin_fixing)}. Se usó el USDCLP observado (spot) de "
             f"la fecha de proceso ({md.spot:,.2f}) en su lugar.")
-    liqs = [liquidar_vencimiento(_op_obj(o), o["usdobs"]
-                                  if isinstance(o.get("usdobs"), (int, float))
-                                  else md.spot)
-            for o in vencen]
 
     tag = fecha_proceso.strftime("%Y%m%d")
     p_mtm = os.path.join(out_dir, f"MtM_{tag}.xlsx")
