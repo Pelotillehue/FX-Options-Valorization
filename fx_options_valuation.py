@@ -10,9 +10,10 @@ Replica exactamente:
   - GetFxForward -> forward USDCLP por paridad de tasas
   - MtM_Option_FX -> Black-Scholes (Garman-Kohlhagen, forward) x nominal
 
-Convenciones tomadas del VBA original:
+Convenciones:
   - Descuento Act/360 ; tiempo de la opcion Act/365
-  - Delta con ajuste por prima: -NORMSINV(delta*exp(r_usd*t))
+  - Delta spot sin ajuste por prima: -NORMSINV(delta/FD_USD), con
+    FD_USD = 1/(1 + r_usd*dias/360) (lineal Act/360)
 """
 
 from __future__ import annotations
@@ -154,8 +155,10 @@ class VolSurface:
             df_usd = 1.0 / (1.0 + r_usd * dias / 360.0)
             fwd = md.spot * df_usd / df_clp
             t = dias / 365.0
-            j25 = -normsinv(0.25 * exp(r_usd * dias / 365.0))
-            k10 = -normsinv(0.10 * exp(r_usd * dias / 365.0))
+            # Alfa: se modifico a FD USD lineal Act/360 (antes exp(r_usd*dias/365)),
+            # pues las curvas de tasas estan en esa convencion.
+            j25 = -normsinv(0.25 / df_usd)
+            k10 = -normsinv(0.10 / df_usd)
             s10p = fwd * exp(-k10 * (v10p / 100.0) * sqrt(t) + 0.5 * (v10p / 100.0) ** 2 * t)
             s25p = fwd * exp(-j25 * (v25p / 100.0) * sqrt(t) + 0.5 * (v25p / 100.0) ** 2 * t)
             satm = fwd * exp(0.5 * (vatm / 100.0) ** 2 * t)

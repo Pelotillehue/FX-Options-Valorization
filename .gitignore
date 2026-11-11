@@ -35,3 +35,6 @@ estado/*
 Thumbs.db
 .vscode/
 .idea/
+
+# Archivos de Documentación
+docs/*
