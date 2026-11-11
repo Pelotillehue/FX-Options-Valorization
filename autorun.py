@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import os
 import re
 import argparse
@@ -11,16 +12,16 @@ outlook = client.Dispatch("Outlook.Application").GetNamespace("MAPI")
 inbox = outlook.GetDefaultFolder(6)
 messages = inbox.Items
 messages.Sort("[ReceivedTime]", True)
-attachment_files = []
-sender_email = os.getenv("SENDER_EMAIL")
+sender_email = os.getenv("SENDER_EMAILS")
 subject_email = os.getenv("SUBJECT_EMAIL")
 
 parser = argparse.ArgumentParser(description="Script para ejecución automática del proceso de Valorización de opciones FX de Nevasa.")
 parser.add_argument("--responder", help="Determina si el script debe responder el correo con las carteras automáticamente después de su procesamiento. Por defecto no se responde.", action='store_true')
 
 args = parser.parse_args()
+#print(sender_email, subject_email)
 
-def reply_mail(original_mail, message, attachments: list):
+def reply_mail(original_mail, message, attachments):
     reply = original_mail.ReplyAll()
     reply.Body = message
 
@@ -31,7 +32,9 @@ def reply_mail(original_mail, message, attachments: list):
 
 for i in range(100):
     msg = messages[i]
-    if subject_email in msg.Subject and msg.SenderEmailAddress == sender_email and msg.Attachments.Count > 0:
+    #print(msg.Subject, msg.SenderEmailAddress, msg.ReceivedTime, msg.Attachments.Count)
+    if subject_email in msg.Subject and msg.SenderEmailAddress in sender_email and msg.Attachments.Count > 0:
+        attachment_files = []
         re_process_date = re.search(r" (\d{4})_(\d{2})_(\d{2})", msg.Subject)
         process_date = f"{re_process_date.group(1)}{re_process_date.group(2)}{re_process_date.group(3)}"
         input_path = os.path.join(os.getcwd(), "data", process_date)
@@ -51,16 +54,17 @@ for i in range(100):
             attachment.SaveAsFile(file_path)
             attachment_files.append(attachment.FileName)
 
-        attachment_files.sort()
+        grid_files = [f for f in attachment_files if "grid" in f.lower()]
+        portfolio_files = [f for f in attachment_files if "operaciones" in f.lower()]
 
-        if len(attachment_files) > 2:
-            print("Error: se descargaron mas archivos de los esperados, favor verifique: ")
+        if len(grid_files) != 1 or len(portfolio_files) != 1:
+            print("Error: no se pudo identificar grid y cartera entre los adjuntos, favor verifique:")
             for filename in attachment_files:
                 print(filename)
             break
 
-        grid_path = os.path.join(input_path, attachment_files[0])
-        portfolio_path = os.path.join(input_path, attachment_files[1])
+        grid_path = os.path.join(input_path, grid_files[0])
+        portfolio_path = os.path.join(input_path, portfolio_files[0])
         
         res = daily_process.procesar(grid_path, portfolio_path, None, output_path)
         print(res["resumen"])
