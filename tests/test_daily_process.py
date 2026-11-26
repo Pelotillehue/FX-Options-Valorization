@@ -216,3 +216,100 @@ def test_reprocesar_misma_fecha_no_se_compara_consigo_misma(tmp_path):
     avisos_v2 = dp._detectar_cambios(estado_29_reproceso, [o_29_v2], [o_29_v2],
                                       date(2026, 5, 29))
     assert avisos_v2 == []       # "CP" (hoy) == "CP" (base del 27): sin cambios reales
+
+# ---------- primas desde 'Cartera Vigente' y signo de Prima (CLP) ----------
+def _cv(folio, prima_clp, prima_clp_usd=10.0, venc=date(2026, 5, 29), strike=900):
+    return dict(folio=folio, venc=venc, strike=strike, prima_clp_usd=prima_clp_usd,
+                prima_clp=prima_clp, prima_pct=None, prima_usd=None,
+                margen_clp=None, margen_usd=None)
+
+
+def test_completar_primas_desde_cartera_vigente():
+    o = op("A", 900, "Venta")
+    avisos = dp.completar_primas([o], [_cv("A", 1000000)])
+    assert o["prima_clp"] == 1000000 and o["prima_clp_usd"] == 10.0
+    assert any("Cartera Vigente" in a and "A" in a for a in avisos)
+
+
+def test_completar_primas_no_pisa_lo_que_viene_en_operaciones_diarias():
+    o = op("A", 900, "Venta", prima_clp=500000)
+    assert dp.completar_primas([o], [_cv("A", 1000000)]) == []
+    assert o["prima_clp"] == 500000
+
+
+def test_completar_primas_folio_repetido_usa_strike():
+    o = op("A", 950, "Venta")
+    dp.completar_primas([o], [_cv("A", 1, strike=900), _cv("A", 2, strike=950)])
+    assert o["prima_clp"] == 2
+
+
+def test_completar_primas_avisa_si_no_esta_en_ninguna_hoja():
+    o = op("A", 900, "Venta")
+    avisos = dp.completar_primas([o], [])
+    assert o["prima_clp"] is None
+    assert any("ni en 'Cartera Vigente'" in a for a in avisos)
+
+
+def test_corregir_signo_prima():
+    c = op("C", 900, "Compra", prima_clp=6200000)
+    v = op("V", 900, "Venta", prima_clp=-4500000)
+    ok = op("OK", 900, "Compra", prima_clp=-100)
+    avisos = dp.corregir_signo_prima([c, v, ok])
+    assert c["prima_clp"] == -6200000 and v["prima_clp"] == 4500000
+    assert ok["prima_clp"] == -100
+    assert len(avisos) == 2
+
+
+# ---------- fixing: columna Y o 'USDOBS (Fixing)' ----------
+def _libro_ops(tmp_path, col_y, col_fixing):
+    wb = openpyxl.Workbook()
+    ws = wb.active; ws.title = "Operaciones Diarias"
+    ws.cell(1, 1, "Folio"); ws.cell(1, 25, "Bloomberg Ticker"); ws.cell(1, 29, "USDOBS (Fixing)")
+    ws.cell(2, 1, "A"); ws.cell(2, 2, date(2026, 4, 1)); ws.cell(2, 3, date(2026, 5, 29))
+    ws.cell(2, 7, "Venta"); ws.cell(2, 8, "CALL"); ws.cell(2, 12, 1000); ws.cell(2, 13, 900)
+    ws.cell(2, 25, col_y); ws.cell(2, 29, col_fixing)
+    cv = wb.create_sheet("Cartera Vigente")
+    for c, h in enumerate(["Folio", "Fecha Vencimiento", "Strike", "Prima (CLP)"], 1):
+        cv.cell(1, c, h)
+    cv.cell(2, 1, "A"); cv.cell(2, 2, date(2026, 5, 29)); cv.cell(2, 3, 900); cv.cell(2, 4, 7)
+    p = tmp_path / "ops.xlsx"; wb.save(p)
+    return p
+
+
+def test_fixing_columna_y(tmp_path):
+    ops, _, _ = dp.leer_operaciones(_libro_ops(tmp_path, 950.5, 972.6))
+    assert ops[0]["usdobs"] == 950.5
+
+
+def test_fixing_desde_header_usdobs(tmp_path):
+    ops, _, cv = dp.leer_operaciones(_libro_ops(tmp_path, None, 972.6))
+    assert ops[0]["usdobs"] == 972.6
+    assert cv[0]["folio"] == "A" and cv[0]["prima_clp"] == 7
+
+
+# ---------- Lado Nevasa: Vendio / Compro ----------
+@pytest.mark.parametrize("entrada,esperado", [
+    ("Vendio", "Venta"), ("Vendió", "Venta"), (" VENDIO ", "Venta"), ("Venta", "Venta"),
+    ("Compro", "Compra"), ("compró", "Compra"), ("Compra", "Compra"), ("Otro", "Otro"),
+    (None, None)])
+def test_normalizar_lado(entrada, esperado):
+    assert dp.normalizar_lado(entrada) == esperado
+
+
+def test_lado_vendio_se_lee_como_venta_y_corrige_signo(tmp_path):
+    p = _libro_ops(tmp_path, 950.0, None)
+    wb = openpyxl.load_workbook(p)
+    wb["Operaciones Diarias"].cell(2, 7, "Vendio")
+    wb["Operaciones Diarias"].cell(2, 16, -500000)
+    wb.save(p)
+    ops, _, _ = dp.leer_operaciones(p)
+    assert ops[0]["lado"] == "Venta"
+    avisos = dp.corregir_signo_prima(ops)
+    assert ops[0]["prima_clp"] == 500000 and len(avisos) == 1
+
+
+def test_detectar_cambios_vendio_a_venta_no_alerta():
+    D = date(2026, 5, 29)
+    o = op("A", 900, "Venta", inicio=date(2026, 5, 1), venc=date(2026, 6, 30))
+    foto = dp._foto_cartera([o]); foto["A"]["lado"] = "Vendio"
+    assert dp._detectar_cambios({"operaciones": foto}, [o], [o], D) == []

@@ -80,6 +80,28 @@ sin estado acumulado para eso).
 - **Altas** = `inicio == fecha_proceso`
 - **Vencimientos** = `vencimiento == fecha_proceso` (payoff con fixing USDOBS)
 
+### Primas y fixing
+
+- **Lado Nevasa:** "Vendio" o "Vendió" se leen como "Venta", y "Compro" o "Compró"
+  como "Compra", sin importar mayúsculas ni espacios. Así quedan en MtM, en
+  vencimientos y en la comprobación de signo de la prima. El seguimiento de cambios
+  las trata como equivalentes, de modo que una foto anterior con "Vendio" no genera
+  un aviso de cambio contra "Venta".
+
+- **Prima faltante:** si una operación vigente o que vence no trae ningún dato de
+  prima en `Operaciones Diarias` (Prima CLP por USD, Prima CLP, Prima % y Prima USD
+  vacías), se toman de la hoja `Cartera Vigente` del mismo libro, buscando las
+  columnas por encabezado. La fila se identifica por folio y, si el folio se repite,
+  también por vencimiento y strike. Se completan también los márgenes comerciales
+  vacíos. Queda un aviso con los folios completados y otro con los que no se
+  encontraron en ninguna de las dos hojas.
+- **Signo de Prima (CLP):** negativo si Nevasa compra y positivo si vende. Si el
+  valor leído no calza con el Lado Nevasa, se corrige antes de escribir MtM y
+  vencimientos, y se deja un aviso por folio con el valor original y el corregido.
+- **Fixing de vencimientos:** columna 25 (Y) de `Operaciones Diarias`; si ahí no hay
+  un número, la columna con encabezado `USDOBS (Fixing)` de la misma fila. Si
+  tampoco hay, se usa el spot de la fecha de proceso y queda el aviso de siempre.
+
 ## Seguimiento de cambios en operaciones vigentes
 
 Al cerrar cada corrida se guarda `estado/estado_cartera_YYYYMMDD.json` (carpeta

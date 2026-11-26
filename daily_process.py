@@ -15,7 +15,7 @@ que vencen en la fecha de proceso usando el fixing USDOBS, y genera:
 Uso:
   python daily_process.py <grid.xlsx> <operaciones.xlsx> [YYYY-MM-DD] [dir_salida]
 """
-import sys, os, re, json
+import sys, os, re, json, unicodedata
 from datetime import date, datetime
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -28,10 +28,138 @@ from fx_options_valuation import Operacion, liquidar_vencimiento
 
 
 # --------------------------------------------------------------------------
+def _norm_hdr(v):
+    """Normaliza un encabezado para buscarlo: minusculas y espacios simples."""
+    return " ".join(str(v).split()).lower() if v is not None else ""
+
+
+def _col_por_header(ws, nombre, fila=1):
+    """Indice (1-based) de la columna cuyo encabezado es `nombre`, o None."""
+    buscado = _norm_hdr(nombre)
+    for c in range(1, ws.max_column + 1):
+        if _norm_hdr(ws.cell(fila, c).value) == buscado:
+            return c
+    return None
+
+
+def _es_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+# campos de prima (y margen comercial asociado) que se completan desde la hoja
+# 'Cartera Vigente' cuando 'Operaciones Diarias' no los trae
+CAMPOS_PRIMA_CV = {
+    "prima_clp_usd": "Prima (CLP por USD)", "prima_clp": "Prima (CLP)",
+    "prima_pct": "Prima (% Monto USD)", "prima_usd": "Prima (USD)",
+    "margen_clp": "Margen Comercial (CLP)", "margen_usd": "Margen Comercial (USD)",
+}
+_CAMPOS_PRIMA = ("prima_clp_usd", "prima_clp", "prima_pct", "prima_usd")
+
+
+def leer_cartera_vigente(wb):
+    """Lee la hoja 'Cartera Vigente' (si existe) -> lista de dicts con folio,
+    vencimiento, strike y los campos de prima, ubicados por encabezado."""
+    if "Cartera Vigente" not in wb.sheetnames:
+        return []
+    ws = wb["Cartera Vigente"]
+    c_folio = _col_por_header(ws, "Folio")
+    if c_folio is None:
+        return []
+    c_venc = _col_por_header(ws, "Fecha Vencimiento")
+    c_strike = _col_por_header(ws, "Strike")
+    cols = {k: _col_por_header(ws, h) for k, h in CAMPOS_PRIMA_CV.items()}
+    filas = []
+    for r in range(2, ws.max_row + 1):
+        folio = ws.cell(r, c_folio).value
+        if not folio:
+            continue
+        d = dict(folio=str(folio).strip(),
+                 venc=parse_fecha(ws.cell(r, c_venc).value) if c_venc else None,
+                 strike=ws.cell(r, c_strike).value if c_strike else None)
+        for k, c in cols.items():
+            d[k] = ws.cell(r, c).value if c else None
+        filas.append(d)
+    return filas
+
+
+def _sin_prima(op):
+    return all(op.get(k) in (None, "") for k in _CAMPOS_PRIMA)
+
+
+def completar_primas(ops, cartera_vigente):
+    """Si una operacion no trae ningun dato de prima en 'Operaciones Diarias',
+    los toma de 'Cartera Vigente'. La fila se identifica por folio, y si el
+    folio se repite, ademas por vencimiento y strike. Devuelve los avisos."""
+    por_folio = {}
+    for f in cartera_vigente:
+        por_folio.setdefault(f["folio"], []).append(f)
+    completados, no_encontrados = [], []
+    for o in ops:
+        if not _sin_prima(o):
+            continue
+        cands = por_folio.get(str(o["folio"]).strip(), [])
+        if len(cands) > 1:
+            cands = [f for f in cands
+                     if (f["venc"] is None or f["venc"] == o["venc"])
+                     and (f["strike"] is None or f["strike"] == o["strike"])]
+        cands = [f for f in cands if not _sin_prima(f)]
+        if not cands:
+            no_encontrados.append(o["folio"])
+            continue
+        f = cands[0]
+        for k in CAMPOS_PRIMA_CV:
+            if o.get(k) in (None, "") and f.get(k) not in (None, ""):
+                o[k] = f[k]
+        completados.append(o["folio"])
+    avisos = []
+    if completados:
+        avisos.append("prima tomada de la hoja 'Cartera Vigente' (no venía en "
+                      f"'Operaciones Diarias'): {', '.join(completados)}.")
+    if no_encontrados:
+        avisos.append("operaciones sin prima en 'Operaciones Diarias' ni en "
+                      f"'Cartera Vigente': {', '.join(no_encontrados)}.")
+    return avisos
+
+
+def corregir_signo_prima(ops):
+    """Prima (CLP) negativa si Nevasa compra y positiva si vende. Si el signo
+    leido no calza con el Lado, se corrige y se informa. Devuelve los avisos."""
+    avisos = []
+    for o in ops:
+        p = o.get("prima_clp")
+        if not _es_num(p) or p == 0:
+            continue
+        lado = (o.get("lado") or "").strip().capitalize()
+        if (lado == "Compra" and p > 0) or (lado == "Venta" and p < 0):
+            o["prima_clp"] = -p
+            avisos.append(
+                f"Folio {o['folio']}: Prima (CLP) {p:,.0f} con signo que no calza con "
+                f"Lado Nevasa '{lado}'; se corrigió a {-p:,.0f}.")
+    return avisos
+
+
+# variantes del Lado Nevasa que se aceptan, sin tildes y en mayusculas
+_LADOS = {"VENTA": "Venta", "VENDIO": "Venta", "COMPRA": "Compra", "COMPRO": "Compra"}
+
+
+def normalizar_lado(v):
+    """'Vendio'/'Vendió' -> 'Venta' y 'Compro'/'Compró' -> 'Compra' (sin
+    importar mayusculas ni espacios). Otro valor se devuelve sin cambios."""
+    if not isinstance(v, str):
+        return v
+    t = unicodedata.normalize("NFKD", v.strip())
+    t = "".join(ch for ch in t if not unicodedata.combining(ch)).upper()
+    return _LADOS.get(t, v)
+
+
 def leer_operaciones(path):
-    """Lee la hoja 'Operaciones Diarias' -> lista de dicts con todos los campos."""
+    """Lee la hoja 'Operaciones Diarias' -> lista de dicts con todos los campos.
+    El fixing se toma de la columna 25 (Y); si ahi no hay un numero, de la
+    columna con encabezado 'USDOBS (Fixing)'. Si el libro trae la hoja
+    'Cartera Vigente', se devuelve tambien (para completar primas)."""
     wb = openpyxl.load_workbook(path, data_only=True)
     ws = wb["Operaciones Diarias"]
+    c_fixing = _col_por_header(ws, "USDOBS (Fixing)")
     ops, avisos = [], []
     for r in range(2, ws.max_row + 1):
         folio = ws.cell(r, 1).value
@@ -45,7 +173,7 @@ def leer_operaciones(path):
             continue
         ops.append(dict(
             folio=folio, inicio=inicio, venc=venc,
-            contraparte=ws.cell(r, 6).value, lado=ws.cell(r, 7).value,
+            contraparte=ws.cell(r, 6).value, lado=normalizar_lado(ws.cell(r, 7).value),
             tipo=ws.cell(r, 8).value, modalidad=ws.cell(r, 9).value,
             entrega=ws.cell(r, 10).value, moneda=ws.cell(r, 11).value,
             nominal=ws.cell(r, 12).value, strike=ws.cell(r, 13).value,
@@ -53,10 +181,24 @@ def leer_operaciones(path):
             prima_clp_usd=ws.cell(r, 15).value, prima_pct=ws.cell(r, 17).value,
             prima_clp=ws.cell(r, 16).value, prima_usd=ws.cell(r, 18).value,
             margen_clp=ws.cell(r, 22).value, margen_usd=ws.cell(r, 24).value,
-            usdobs=ws.cell(r, 25).value, itm_src=ws.cell(r, 26).value,
+            usdobs=_fixing_fila(ws, r, c_fixing), itm_src=ws.cell(r, 26).value,
         ))
+    cartera_vigente = leer_cartera_vigente(wb)
     wb.close()
-    return ops, avisos
+    return ops, avisos, cartera_vigente
+
+
+def _fixing_fila(ws, r, c_fixing):
+    """Fixing de la fila: columna 25 (Y) si es numero; si no, la columna
+    'USDOBS (Fixing)'."""
+    v = ws.cell(r, 25).value
+    if _es_num(v):
+        return v
+    if c_fixing is not None:
+        v2 = ws.cell(r, c_fixing).value
+        if _es_num(v2):
+            return v2
+    return v
 
 
 def clasificar(ops, fecha_proceso):
@@ -98,6 +240,9 @@ def _valor_serializable(campo, v):
 
 def _valor_comparable(campo, v):
     """Normaliza un valor (recien leido o recuperado del JSON) para comparar."""
+    if campo == "lado":
+        # fotos antiguas pueden traer 'Vendio'/'Compro': equivalen a 'Venta'/'Compra'
+        v = normalizar_lado(v)
     if campo == "venc":
         return _valor_serializable(campo, v)
     if isinstance(v, str):
@@ -604,11 +749,18 @@ def procesar(grid_path, ops_path, fecha_proceso=None, out_dir="salidas",
         m = re.search(r"al (\d{4})_(\d{2})_(\d{2})", os.path.basename(ops_path))
         if m:
             fecha_proceso = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    ops, avisos = leer_operaciones(ops_path)
+    ops, avisos, cartera_vigente = leer_operaciones(ops_path)
     md = load_market(grid_path, fecha_proceso=fecha_proceso)
     avisos = list(avisos) + [f"datos de mercado: {a}" for a in (md.avisos or [])]
     fecha_proceso = md.fecha_proceso
     vigentes, vencen, altas = clasificar(ops, fecha_proceso)
+
+    # primas: completar desde 'Cartera Vigente' las que no vienen en
+    # 'Operaciones Diarias' y corregir el signo de Prima (CLP) segun el Lado,
+    # solo en las operaciones que van a los reportes (vigentes y vencimientos)
+    del_dia = vigentes + [o for o in vencen if all(o is not v for v in vigentes)]
+    avisos += completar_primas(del_dia, cartera_vigente)
+    avisos += corregir_signo_prima(del_dia)
 
     # seguimiento de cambios en operaciones ya vigentes (contraparte, monto,
     # strike, vencimiento, etc.) y liquidaciones anticipadas, contra la foto
