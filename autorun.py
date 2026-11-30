@@ -19,7 +19,6 @@ parser = argparse.ArgumentParser(description="Script para ejecución automática
 parser.add_argument("--responder", help="Determina si el script debe responder el correo con las carteras automáticamente después de su procesamiento. Por defecto no se responde.", action='store_true')
 
 args = parser.parse_args()
-#print(sender_email, subject_email)
 
 def reply_mail(original_mail, message, attachments):
     reply = original_mail.ReplyAll()
@@ -32,7 +31,6 @@ def reply_mail(original_mail, message, attachments):
 
 for i in range(100):
     msg = messages[i]
-    #print(msg.Subject, msg.SenderEmailAddress, msg.ReceivedTime, msg.Attachments.Count)
     if subject_email in msg.Subject and msg.SenderEmailAddress in sender_email and msg.Attachments.Count > 0:
         attachment_files = []
         re_process_date = re.search(r" (\d{4})_(\d{2})_(\d{2})", msg.Subject)
